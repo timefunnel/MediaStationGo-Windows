@@ -74,21 +74,30 @@ only an opaque selector; the renderer cannot derive or receive the token from
 it. The regular JSON settings file contains no account secret; its only
 account-related value is the selected server URL.
 
-Credential payload schema v3 stores the Emby client identity with the secret.
-Schema v1 credentials and the legacy `mediastation_go` identity remain readable
-and normalize to `mediastation_windows`; users are not required to sign in
-again. Supported identities are intentionally closed to MediaStation Windows,
+Credential payload schema v3 adds an optional `login` field for the submitted
+login name and password after successful authentication. Only the per-account
+entry contains it. Older clients can still read the token. Existing accounts
+without a saved password work until their token is rejected,
+then the account needs one password entry via Edit. The legacy
+`mediastation_go` identity normalizes to `mediastation_windows`.
+Supported identities are intentionally closed to MediaStation Windows,
 SenPlayer, and Infuse. Proxy mode is an application-wide preference and is not
 stored in each account credential. API requests, redirect/Range probes,
 subtitles, playback reporting, and mpv HTTP playback use the selected identity
 and current proxy mode independently of the server implementation.
 
 Startup restores the active credential only when its exact normalized server
-URL matches the selected server. It also creates or refreshes that account's
-per-account credential as a migration step, so installations with the former
-single-account credential become selectable without another login. Malformed,
+URL matches the selected server. It loads the matching account entry, creating
+one for older single-account installations. Malformed,
 unreadable, mismatched, or target/content-inconsistent credentials fail
 explicitly and are not silently deleted or skipped.
+
+On HTTP 401 during startup, account selection, catalog requests or playback
+source lookup, the native client can authenticate once against the saved
+server with the original client profile. It checks the user ID and validates
+the new token against `System/Info` before committing. Concurrent requests
+share a successful renewal. HTTP 403, transport errors, and failures on media
+redirects never trigger password submission.
 
 The account drawer enumerates the per-account Credential Manager entries with a
 target-prefix filter and groups users by normalized server URL. It receives

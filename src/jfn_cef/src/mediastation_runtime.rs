@@ -517,6 +517,8 @@ struct MediaStationRuntime {
     home_cache: HomeSnapshotCache,
     recommendation_cache: Mutex<HomeRecommendationCache>,
     recommendation_refresh: Mutex<()>,
+    // Serialize renewals and remember a rejected login for this session.
+    login_refresh: Mutex<Option<(u64, LoadFailure)>>,
     series_detail_cache: Mutex<SeriesDetailSnapshotCache>,
     image_cache: Mutex<ImageDiskCache>,
     state: Mutex<RuntimeState>,
@@ -676,7 +678,7 @@ impl Drop for ImageRequestGuard {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct LoadFailure {
     code: &'static str,
     message: std::borrow::Cow<'static, str>,
@@ -722,6 +724,7 @@ impl MediaStationRuntime {
                 cache_root.join("mediastation-recommendations-v1"),
             )),
             recommendation_refresh: Mutex::new(()),
+            login_refresh: Mutex::new(None),
             series_detail_cache: Mutex::new(SeriesDetailSnapshotCache::new(
                 cache_root.join(SERIES_DETAIL_CACHE_DIRECTORY),
             )),
@@ -1267,20 +1270,20 @@ impl MediaStationRuntime {
         &self,
         expected_generation: u64,
         session: MediaStationSession,
-        user_name: String,
         stored: &StoredSession,
+        expected_account: Option<&StoredSession>,
     ) -> Result<Value, LoadFailure> {
         let (payload, stopped) = {
             let mut state = self.state.lock();
             if state.generation != expected_generation {
                 return Err(session_changed());
             }
-            persist_active_session(stored)?;
+            persist_active_session(stored, expected_account)?;
             let stopped = take_stopped_report(&mut state);
             state.generation = state.generation.wrapping_add(1);
             state.session = Some(session);
             state.session_profile = Some(SessionProfile {
-                user_name,
+                user_name: stored.user_name.clone(),
                 persisted: true,
             });
             state.active_subtitle = None;
@@ -1381,7 +1384,11 @@ impl MediaStationRuntime {
         Ok(deleted)
     }
 
-    fn switch_to_saved_account(&self, account_id: &str) -> Result<Value, LoadFailure> {
+    fn switch_to_saved_account(
+        &self,
+        expected_generation: u64,
+        account_id: &str,
+    ) -> Result<Value, LoadFailure> {
         let store = WindowsCredentialStore::account_by_id(account_id).map_err(|error| {
             LoadFailure::new(error.code(), "The selected account identifier is invalid")
         })?;
@@ -1406,49 +1413,8 @@ impl MediaStationRuntime {
                 "The selected credential does not match its account identifier",
             ));
         }
-        let authorization = native_authorization_header(
-            Some(stored.access_token_secret()),
-            stored.connection.client,
-        )?;
-        let session = runtime_session_from_stored(&stored, authorization).map_err(|error| {
-            log_error(&format!(
-                "MediaStation saved account could not be configured: code={}",
-                api_error_code(&error)
-            ));
-            LoadFailure::new(
-                "saved_account_invalid",
-                "The saved account could not be configured",
-            )
-        })?;
-        let session =
-            discover_session_protocol_extensions(&self.api, session).map_err(|error| {
-                log_error(&format!(
-                    "MediaStation saved account capabilities could not be loaded: code={}",
-                    api_error_code(&error)
-                ));
-                LoadFailure::new(
-                    "server_capabilities_unavailable",
-                    "The server capabilities could not be loaded",
-                )
-            })?;
-        let user_name = stored.user_name.clone();
-        let (payload, stopped) = {
-            let mut state = self.state.lock();
-            persist_active_session(&stored)?;
-            let stopped = take_stopped_report(&mut state);
-            state.generation = state.generation.wrapping_add(1);
-            state.session = Some(session);
-            state.session_profile = Some(SessionProfile {
-                user_name,
-                persisted: true,
-            });
-            state.active_subtitle = None;
-            state.active_interpolation = None;
-            state.active_enhancements.clear();
-            (session_status_payload(&state), stopped)
-        };
-        self.enqueue_report(stopped);
-        Ok(payload)
+        let (updated, session) = connect_saved_account(&self.api, &stored)?;
+        self.commit_persisted_session(expected_generation, session, &updated, Some(&stored))
     }
 
     fn delete_saved_account(&self, account_id: &str) -> Result<Value, LoadFailure> {
@@ -1483,7 +1449,9 @@ impl MediaStationRuntime {
                 session.base_url == stored.base_url && session.user_id == stored.user_id
             });
             let active_store = WindowsCredentialStore::active();
-            let active_stored = if active {
+            // Restore can fail before an in-memory session exists. Deleting
+            // that account must also remove its persisted startup snapshot.
+            let active_stored = if active || state.session.is_none() {
                 active_store.load().map_err(|error| {
                     log_error(&format!(
                         "MediaStation active credential read before account deletion failed: code={}",
@@ -1521,7 +1489,11 @@ impl MediaStationRuntime {
                     "The selected account is no longer available",
                 ));
             }
-            let active_deleted = if active {
+            let active_deleted = if active
+                || active_stored
+                    .as_ref()
+                    .is_some_and(|saved| saved.account_id() == account_id)
+            {
                 match active_store.delete() {
                     Ok(deleted) => deleted,
                     Err(error) => {
@@ -1566,7 +1538,7 @@ impl MediaStationRuntime {
                 json!({
                     "deleted": true,
                     "activeDeleted": active_deleted,
-                    "configured": !active,
+                    "configured": state.session.is_some(),
                     "accountId": account_id,
                 }),
                 stopped,
@@ -1600,33 +1572,7 @@ impl MediaStationRuntime {
         let store = WindowsCredentialStore::account_by_id(account_id).map_err(|error| {
             LoadFailure::new(error.code(), "The selected account identifier is invalid")
         })?;
-        let authorization = native_authorization_header(
-            Some(stored.access_token_secret()),
-            stored.connection.client,
-        )?;
-        let updated_session =
-            runtime_session_from_stored(stored, authorization).map_err(|error| {
-                log_error(&format!(
-                    "MediaStation updated account could not be configured: code={}",
-                    api_error_code(&error)
-                ));
-                LoadFailure::new(
-                    "updated_account_invalid",
-                    "The updated account could not be configured",
-                )
-            })?;
-        let updated_session = discover_session_protocol_extensions(&self.api, updated_session)
-            .map_err(|error| {
-                log_error(&format!(
-                    "MediaStation updated account capabilities could not be loaded: code={}",
-                    api_error_code(&error)
-                ));
-                LoadFailure::new(
-                    "server_capabilities_unavailable",
-                    "The server capabilities could not be loaded",
-                )
-            })?;
-
+        let updated_session = validated_session(&self.api, stored)?;
         let (payload, stopped) = {
             let mut state = self.state.lock();
             if state.generation != expected_generation {
@@ -1684,7 +1630,7 @@ impl MediaStationRuntime {
                 ));
                 LoadFailure::new(error.code(), "The selected account could not be updated")
             })?;
-            if active && let Err(error) = active_store.save(stored) {
+            if active && let Err(error) = active_store.save(&stored.session_only()) {
                 if let Err(rollback) = store.save(&previous) {
                     log_error(&format!(
                         "MediaStation account update rollback failed: update_code={} rollback_code={}",
@@ -1724,6 +1670,95 @@ impl MediaStationRuntime {
         };
         self.enqueue_report(stopped);
         Ok(payload)
+    }
+
+    fn with_session_retry<T>(
+        &self,
+        snapshot: &SessionSnapshot,
+        request: impl Fn(&SessionSnapshot) -> Result<T, LoadFailure>,
+    ) -> Result<T, LoadFailure> {
+        match request(snapshot) {
+            Err(failure) if failure.code == "session_unauthorized" => {
+                let updated = self.refresh_session(snapshot)?;
+                request(&updated)
+            }
+            result => result,
+        }
+    }
+
+    fn refresh_session(&self, snapshot: &SessionSnapshot) -> Result<SessionSnapshot, LoadFailure> {
+        let mut rejected = self.login_refresh.lock();
+        {
+            let state = self.state.lock();
+            if state.generation != snapshot.generation {
+                return Err(session_changed());
+            }
+            if !state
+                .session_profile
+                .as_ref()
+                .is_some_and(|profile| profile.persisted)
+            {
+                return Err(session_unauthorized());
+            }
+            let current = state.session.as_ref().ok_or_else(session_changed)?;
+            if current.access_token_secret() != snapshot.session.access_token_secret() {
+                // Another request has already renewed this account.
+                return Ok(SessionSnapshot {
+                    session: current.clone(),
+                    generation: state.generation,
+                });
+            }
+            if let Some((generation, failure)) = rejected.as_ref()
+                && *generation == snapshot.generation
+            {
+                return Err(failure.clone());
+            }
+        }
+        let current = &snapshot.session;
+        let previous = WindowsCredentialStore::account(&current.base_url, &current.user_id)
+            .load()
+            .map_err(|error| LoadFailure::new(error.code(), "The saved account could not be read"))?
+            .ok_or_else(session_changed)?;
+        if previous.base_url != current.base_url
+            || previous.user_id != current.user_id
+            || previous.connection.client != current.connection.client
+            || previous.access_token_secret() != current.access_token_secret()
+        {
+            return Err(session_changed());
+        }
+        let (stored, session) =
+            reauthenticate_account(&self.api, &previous).inspect_err(|failure| {
+                if matches!(
+                    failure.code,
+                    "saved_login_invalid"
+                        | "saved_login_required"
+                        | "session_unauthorized"
+                        | "authentication_forbidden"
+                        | "account_identity_changed"
+                ) {
+                    *rejected = Some((snapshot.generation, failure.clone()));
+                }
+            })?;
+        let mut state = self.state.lock();
+        if state.generation != snapshot.generation || state.session.as_ref() != Some(current) {
+            return Err(session_changed());
+        }
+        persist_active_session(&stored, Some(&previous))?;
+        // Renewing the same account must not stop playback or invalidate
+        // other requests waiting on this renewal.
+        state.session = Some(session.clone());
+        state.session_profile = Some(SessionProfile {
+            user_name: stored.user_name,
+            persisted: true,
+        });
+        if let Some(report) = &mut state.active_report {
+            report.session = session.clone();
+        }
+        *rejected = None;
+        Ok(SessionSnapshot {
+            session,
+            generation: snapshot.generation,
+        })
     }
 
     fn ensure_generation(&self, generation: u64) -> Result<(), LoadFailure> {
@@ -2442,7 +2477,7 @@ fn report_job(active: &ActivePlaybackReport, kind: ReportKind) -> ReportJob {
 }
 
 static RUNTIME: OnceLock<Result<Arc<MediaStationRuntime>, ()>> = OnceLock::new();
-static STARTUP_SESSION: OnceLock<Result<bool, String>> = OnceLock::new();
+static STARTUP_SESSION: OnceLock<Result<bool, LoadFailure>> = OnceLock::new();
 
 /// The player UI's danmaku switch before/without a runtime. See
 /// [`set_danmaku_enabled`].
@@ -2620,34 +2655,44 @@ pub(crate) fn session_is_configured() -> bool {
         .unwrap_or(false)
 }
 
-fn restore_persisted_session_on_startup() -> Result<bool, String> {
-    let store = WindowsCredentialStore::active();
-    let Some(stored) = store.load().map_err(|error| error.code().to_string())? else {
+fn restore_persisted_session_on_startup() -> Result<bool, LoadFailure> {
+    let runtime = runtime()?;
+    let generation = runtime.state.lock().generation;
+    let read_failure = |error: CredentialError| {
+        LoadFailure::new(error.code(), "The saved session could not be read")
+    };
+    let Some(active) = WindowsCredentialStore::active()
+        .load()
+        .map_err(read_failure)?
+    else {
         return Ok(false);
     };
-    let configured_url =
-        parse_server_url(&jfn_config::server_url()).map_err(|failure| failure.code.to_string())?;
-    if configured_url != stored.base_url {
-        return Err("credential_server_mismatch".to_string());
+    if parse_server_url(&jfn_config::server_url())? != active.base_url {
+        return Err(LoadFailure::new(
+            "credential_server_mismatch",
+            "The saved session belongs to a different server",
+        ));
     }
-    let account_store = WindowsCredentialStore::account(&stored.base_url, &stored.user_id);
-    let saved = account_store
-        .load()
-        .map_err(|error| error.code().to_string())?;
-    if saved.as_ref() != Some(&stored) {
-        account_store
-            .save(&stored)
-            .map_err(|error| error.code().to_string())?;
+    let account_store = WindowsCredentialStore::account(&active.base_url, &active.user_id);
+    // Older installations may only have an active session. Migrate it even
+    // if its token has expired so Edit is available on the account screen.
+    let previous = match account_store.load().map_err(read_failure)? {
+        Some(saved) => saved,
+        None => {
+            account_store.save(&active).map_err(|error| {
+                LoadFailure::new(error.code(), "The legacy account could not be saved")
+            })?;
+            active.clone()
+        }
+    };
+    if previous.account_id() != active.account_id() {
+        return Err(LoadFailure::new(
+            "credential_account_mismatch",
+            "The saved account does not match the active session",
+        ));
     }
-    let authorization =
-        native_authorization_header(Some(stored.access_token_secret()), stored.connection.client)
-            .map_err(|failure| failure.code.to_string())?;
-    let session = runtime_session_from_stored(&stored, authorization)
-        .map_err(|error| api_error_code(&error).to_string())?;
-    let runtime = runtime().map_err(|failure| failure.code.to_string())?;
-    let session = discover_session_protocol_extensions(&runtime.api, session)
-        .map_err(|error| api_error_code(&error).to_string())?;
-    runtime.configure_session_profile(session, stored.user_name, true);
+    let (stored, session) = connect_saved_account(&runtime.api, &previous)?;
+    runtime.commit_persisted_session(generation, session, &stored, Some(&previous))?;
     Ok(true)
 }
 
@@ -2978,18 +3023,18 @@ pub(crate) fn handle_session_status_message(
                         "MediaStation native session restored from Windows Credential Manager",
                     ),
                     Ok(false) => {}
-                    Err(code) => log_error(&format!(
-                        "MediaStation native session restore failed: code={code}"
+                    Err(failure) => log_error(&format!(
+                        "MediaStation native session restore failed: code={}",
+                        failure.code
                     )),
                 }
                 result
             });
             let response = runtime().and_then(|runtime| {
-                if restored.is_err() && runtime.state.lock().session.is_none() {
-                    return Err(LoadFailure::new(
-                        "session_restore_failed",
-                        "The saved session could not be restored; select an account to reconnect",
-                    ));
+                if let Err(failure) = restored
+                    && runtime.state.lock().session.is_none()
+                {
+                    return Err(failure.clone());
                 }
                 Ok(runtime.session_status_payload())
             });
@@ -3166,17 +3211,52 @@ pub(crate) fn handle_switch_account_message(
             return true;
         }
     };
-    match runtime.switch_to_saved_account(&account_id) {
-        Ok(payload) => {
-            dispatch_response(&layer, &request_id, OPERATION_SWITCH_ACCOUNT, true, payload)
+    let guard = match runtime.begin_auth_request(&request_id) {
+        Ok(guard) => guard,
+        Err(failure) => {
+            dispatch_response(
+                &layer,
+                &request_id,
+                OPERATION_SWITCH_ACCOUNT,
+                false,
+                failure.payload(),
+            );
+            return true;
         }
-        Err(failure) => dispatch_response(
+    };
+    let worker_layer = Arc::clone(&layer);
+    let spawn = thread::Builder::new()
+        .name("mediastation-account-switch".to_string())
+        .spawn(move || {
+            let result = runtime.switch_to_saved_account(guard.generation, &account_id);
+            let (ok, payload) = match result {
+                Ok(payload) => (true, payload),
+                Err(failure) => (false, failure.payload()),
+            };
+            dispatch_response(
+                &worker_layer,
+                &guard.request_id,
+                OPERATION_SWITCH_ACCOUNT,
+                ok,
+                payload,
+            );
+        });
+    if let Err(error) = spawn {
+        log_error(&format!(
+            "MediaStation switch worker could not start: kind={}",
+            error.kind()
+        ));
+        dispatch_response(
             &layer,
             &request_id,
             OPERATION_SWITCH_ACCOUNT,
             false,
-            failure.payload(),
-        ),
+            LoadFailure::new(
+                "request_thread_failed",
+                "The switch worker could not be started",
+            )
+            .payload(),
+        );
     }
     true
 }
@@ -3424,7 +3504,9 @@ pub(crate) fn handle_catalog_message(layer: Option<Arc<Inner>>, args: Option<&Li
         .name(format!("mediastation-{operation}"))
         .spawn(move || {
             let _guard = guard;
-            match execute_catalog_request(&worker_runtime, &snapshot, &request) {
+            match worker_runtime.with_session_retry(&snapshot, |session| {
+                execute_catalog_request(&worker_runtime, session, &request)
+            }) {
                 Ok(payload) => {
                     dispatch_response(&worker_layer, &request_id, operation, true, payload)
                 }
@@ -4364,6 +4446,15 @@ fn usize_param(params: &Value, field: &'static str, default: usize) -> Result<us
 }
 
 fn catalog_failure(operation: CatalogOperation, error: &ApiError) -> LoadFailure {
+    if matches!(
+        error,
+        ApiError::HttpStatus {
+            status_code: 401,
+            ..
+        }
+    ) {
+        return session_unauthorized();
+    }
     log_error(&format!(
         "MediaStation catalog request failed: operation={} code={}",
         operation.label(),
@@ -4832,66 +4923,137 @@ fn server_id_from_base_url(base_url: &Url) -> String {
     format!("{digest:x}")
 }
 
-fn execute_authentication(
-    runtime: &MediaStationRuntime,
-    expected_generation: u64,
-    request: &AuthRequest,
-) -> Result<Value, LoadFailure> {
-    ensure_server_connection_profile(&request.base_url, request.connection)?;
-    let base_authorization = native_authorization_header(None, request.connection.client)?;
-    let authenticated = runtime
-        .api
-        .authenticate_with_profile(
-            &request.base_url,
-            &request.username,
-            &request.password,
-            &base_authorization,
-            request.connection,
-        )
+fn authenticate_account(
+    api: &MediaStationApiClient,
+    base_url: &Url,
+    username: &str,
+    password: &str,
+    connection: MediaStationConnectionProfile,
+) -> Result<StoredSession, LoadFailure> {
+    let authorization = native_authorization_header(None, connection.client)?;
+    let authenticated = api
+        .authenticate_with_profile(base_url, username, password, &authorization, connection)
         .map_err(|error| authentication_failure(&error))?;
     let access_token = authenticated.access_token_secret().to_string();
-    let stored = StoredSession::new_with_profile(
+    StoredSession::new_with_profile(
         authenticated.base_url,
         authenticated.user_id,
         authenticated.user_name,
         access_token,
-        request.connection,
+        connection,
     )
+    .and_then(|stored| stored.with_login(username.trim(), password))
     .map_err(|error| {
         log_error(&format!(
             "MediaStation authenticated session was rejected: code={}",
             error.code()
         ));
         LoadFailure::new(error.code(), "The authenticated session is invalid")
-    })?;
+    })
+}
+
+fn validated_session(
+    api: &MediaStationApiClient,
+    stored: &StoredSession,
+) -> Result<MediaStationSession, LoadFailure> {
     let authorization =
         native_authorization_header(Some(stored.access_token_secret()), stored.connection.client)?;
-    let session = runtime_session_from_stored(&stored, authorization).map_err(|error| {
-        log_error(&format!(
-            "MediaStation authenticated session could not be configured: code={}",
-            api_error_code(&error)
-        ));
+    let session = runtime_session_from_stored(stored, authorization).map_err(|error| {
         LoadFailure::new(
-            "authenticated_session_invalid",
-            "The authenticated session could not be configured",
+            api_error_code(&error),
+            "The authenticated session is invalid",
         )
     })?;
-    let session = discover_session_protocol_extensions(&runtime.api, session).map_err(|error| {
+    discover_session_protocol_extensions(api, session).map_err(|error| {
+        if let ApiError::HttpStatus { status_code, .. } = error {
+            log_error(&format!(
+                "MediaStation System/Info failed: http_status={status_code}"
+            ));
+            if status_code == 401 {
+                return session_unauthorized();
+            }
+            return LoadFailure::dynamic(
+                "server_capabilities_http_error",
+                format!("无法读取服务器信息（HTTP {status_code}）"),
+            );
+        }
         log_error(&format!(
-            "MediaStation authenticated server capabilities could not be loaded: code={}",
+            "MediaStation System/Info failed: code={}",
             api_error_code(&error)
         ));
         LoadFailure::new(
             "server_capabilities_unavailable",
             "The server capabilities could not be loaded",
         )
-    })?;
-    runtime.commit_persisted_session(
-        expected_generation,
-        session,
-        stored.user_name.clone(),
-        &stored,
+    })
+}
+
+fn session_unauthorized() -> LoadFailure {
+    LoadFailure::new(
+        "session_unauthorized",
+        "The server rejected the access token",
     )
+}
+
+fn reauthenticate_account(
+    api: &MediaStationApiClient,
+    previous: &StoredSession,
+) -> Result<(StoredSession, MediaStationSession), LoadFailure> {
+    let (username, password) = previous.login_secret().ok_or_else(|| {
+        LoadFailure::new("saved_login_required", "The saved account needs a password")
+    })?;
+    let connection = MediaStationConnectionProfile {
+        client: previous.connection.client,
+        proxy: configured_proxy_mode(),
+    };
+    let stored = authenticate_account(api, &previous.base_url, username, password, connection)
+        .map_err(|failure| {
+            if failure.code == "invalid_credentials" {
+                LoadFailure::new("saved_login_invalid", "The server rejected the saved login")
+            } else {
+                failure
+            }
+        })?;
+    if stored.account_id() != previous.account_id() {
+        return Err(LoadFailure::new(
+            "account_identity_changed",
+            "The authenticated user does not match the saved account",
+        ));
+    }
+    // A fresh token must work before either persisted entry is replaced.
+    // A second 401 is final, never another password request.
+    let session = validated_session(api, &stored)?;
+    Ok((stored, session))
+}
+
+fn connect_saved_account(
+    api: &MediaStationApiClient,
+    stored: &StoredSession,
+) -> Result<(StoredSession, MediaStationSession), LoadFailure> {
+    match validated_session(api, stored) {
+        Ok(session) => Ok((stored.clone(), session)),
+        Err(failure) if failure.code == "session_unauthorized" => {
+            reauthenticate_account(api, stored)
+        }
+        Err(failure) => Err(failure),
+    }
+}
+
+fn execute_authentication(
+    runtime: &MediaStationRuntime,
+    expected_generation: u64,
+    request: &AuthRequest,
+) -> Result<Value, LoadFailure> {
+    ensure_server_connection_profile(&request.base_url, request.connection)?;
+    let stored = authenticate_account(
+        &runtime.api,
+        &request.base_url,
+        &request.username,
+        &request.password,
+        request.connection,
+    )?;
+    let session = validated_session(&runtime.api, &stored)?;
+    runtime.commit_persisted_session(expected_generation, session, &stored, None)
 }
 
 fn execute_account_update(
@@ -4930,36 +5092,13 @@ fn execute_account_update(
         ));
     }
 
-    let base_authorization = native_authorization_header(None, previous.connection.client)?;
-    let connection = MediaStationConnectionProfile {
-        client: previous.connection.client,
-        proxy: configured_proxy_mode(),
-    };
-    let authenticated = runtime
-        .api
-        .authenticate_with_profile(
-            &previous.base_url,
-            &request.username,
-            &request.password,
-            &base_authorization,
-            connection,
-        )
-        .map_err(|error| authentication_failure(&error))?;
-    let access_token = authenticated.access_token_secret().to_string();
-    let stored = StoredSession::new_with_profile(
-        authenticated.base_url,
-        authenticated.user_id,
-        authenticated.user_name,
-        access_token,
-        previous.connection,
-    )
-    .map_err(|error| {
-        log_error(&format!(
-            "MediaStation updated authenticated session was rejected: code={}",
-            error.code()
-        ));
-        LoadFailure::new(error.code(), "The authenticated session is invalid")
-    })?;
+    let stored = authenticate_account(
+        &runtime.api,
+        &previous.base_url,
+        &request.username,
+        &request.password,
+        request.connection,
+    )?;
     runtime.update_saved_account(expected_generation, &request.account_id, &stored)
 }
 
@@ -4996,7 +5135,10 @@ fn saved_server_client_profile_conflicts(
     })
 }
 
-fn persist_active_session(stored: &StoredSession) -> Result<(), LoadFailure> {
+fn persist_active_session(
+    stored: &StoredSession,
+    expected_account: Option<&StoredSession>,
+) -> Result<(), LoadFailure> {
     let account_store = WindowsCredentialStore::account(&stored.base_url, &stored.user_id);
     let active_store = WindowsCredentialStore::active();
     let previous_account = account_store.load().map_err(|error| {
@@ -5009,6 +5151,9 @@ fn persist_active_session(stored: &StoredSession) -> Result<(), LoadFailure> {
             "The existing MediaStation account could not be read securely",
         )
     })?;
+    if expected_account.is_some() && previous_account.as_ref() != expected_account {
+        return Err(session_changed());
+    }
     if previous_account
         .as_ref()
         .is_some_and(|session| session.account_id() != stored.account_id())
@@ -5061,8 +5206,9 @@ fn persist_active_session(stored: &StoredSession) -> Result<(), LoadFailure> {
         ));
     }
 
-    if previous_active.as_ref() != Some(stored)
-        && let Err(error) = active_store.save(stored)
+    let active = stored.session_only();
+    if previous_active.as_ref() != Some(&active)
+        && let Err(error) = active_store.save(&active)
     {
         log_error(&format!(
             "MediaStation credential persistence failed: code={}",
@@ -5397,7 +5543,9 @@ pub(crate) fn handle_load_message(layer: Option<Arc<Inner>>, args: Option<&ListV
         .name("mediastation-load".to_string())
         .spawn(move || {
             let _guard = guard;
-            let result = execute_load(&worker_runtime, &snapshot, &request);
+            let result = worker_runtime.with_session_retry(&snapshot, |session| {
+                execute_load(&worker_runtime, session, &request)
+            });
             match result {
                 Ok(payload) => dispatch_response(
                     &layer_for_worker,
@@ -8369,6 +8517,18 @@ fn session_changed() -> LoadFailure {
 }
 
 fn api_failure(stage: &'static str, error: &ApiError) -> LoadFailure {
+    // A CDN error or an expired signed stream URL must never trigger login.
+    if stage == "playback_info_failed"
+        && matches!(
+            error,
+            ApiError::HttpStatus {
+                status_code: 401,
+                ..
+            }
+        )
+    {
+        return session_unauthorized();
+    }
     log_error(&format!(
         "MediaStation API stage failed: stage={stage} code={}",
         api_error_code(error)
@@ -9078,12 +9238,152 @@ mod tests {
         }
     }
 
+    fn saved_login_fixture(base_url: Url) -> StoredSession {
+        StoredSession::new_with_profile(
+            base_url.join("emby").expect("base path"),
+            "user-1",
+            "Display Name",
+            "old-token",
+            MediaStationConnectionProfile::emby(MediaStationClientProfile::SenPlayer),
+        )
+        .expect("account")
+        .with_login("login-name", "password-fixture")
+        .expect("login")
+    }
+
+    const NEW_LOGIN: &str =
+        r#"{"User":{"Id":"user-1","Name":"Display Name"},"AccessToken":"fresh-token"}"#;
+
+    #[test]
+    fn saved_account_renews_once_and_validates_before_replacing_the_token() {
+        let api = MediaStationApiClient::new("test".to_string()).expect("API");
+        let (url, server) = response_server(vec![(401, "{}"), (200, NEW_LOGIN), (200, "{}")]);
+        let old = saved_login_fixture(url);
+        let (stored, session) = connect_saved_account(&api, &old).expect("renewed");
+        assert_eq!(stored.account_id(), old.account_id());
+        assert_eq!(stored.login_secret(), old.login_secret());
+        assert_eq!(session.access_token_secret(), "fresh-token");
+        assert_eq!(stored.access_token_secret(), session.access_token_secret());
+        let requests = server.join().expect("server");
+        assert!(requests[0].starts_with("GET /emby/System/Info "));
+        assert!(requests[0].contains("old-token"));
+        assert!(requests[1].starts_with("POST /emby/Users/AuthenticateByName "));
+        assert!(requests[1].contains("SenPlayer"));
+        assert!(!requests[1].contains("old-token"));
+        let body: Value = serde_json::from_str(requests[1].split_once("\r\n\r\n").expect("body").1)
+            .expect("JSON");
+        assert_eq!(
+            body,
+            json!({"Username":"login-name", "Pw":"password-fixture"})
+        );
+        assert!(requests[2].starts_with("GET /emby/System/Info "));
+        assert!(requests[2].contains("fresh-token"));
+        assert!(!requests[2].contains("password-fixture"));
+    }
+
+    #[test]
+    fn saved_account_never_submits_a_password_without_401() {
+        let api = MediaStationApiClient::new("test".to_string()).expect("API");
+        for status in [200, 302, 403, 429, 502] {
+            let (url, server) = response_server(vec![(status, "{}")]);
+            let old = saved_login_fixture(url);
+            let result = connect_saved_account(&api, &old);
+            if status == 200 {
+                assert_eq!(result.expect("valid token").0, old);
+            } else {
+                let failure = result.expect_err("HTTP status");
+                assert_eq!(failure.code, "server_capabilities_http_error");
+                assert!(failure.message.contains(&status.to_string()));
+            }
+            let requests = server.join().expect("server");
+            assert!(!requests[0].contains("password-fixture"));
+        }
+    }
+
+    #[test]
+    fn saved_account_requires_manual_login_for_old_credentials_and_rejects_wrong_users() {
+        let api = MediaStationApiClient::new("test".to_string()).expect("API");
+        let denied = (401, "{}");
+        let other = (
+            200,
+            r#"{"User":{"Id":"user-2","Name":"Other"},"AccessToken":"other-token"}"#,
+        );
+        for (responses, code) in [
+            (vec![denied], "saved_login_required"),
+            (vec![denied, denied], "saved_login_invalid"),
+            (vec![denied, other], "account_identity_changed"),
+            (
+                vec![denied, (200, NEW_LOGIN), denied],
+                "session_unauthorized",
+            ),
+        ] {
+            let (url, server) = response_server(responses);
+            let mut stored = saved_login_fixture(url);
+            if code == "saved_login_required" {
+                stored = stored.session_only();
+            }
+            let failure = connect_saved_account(&api, &stored).expect_err("login rejected");
+            assert_eq!(failure.code, code);
+            assert_eq!(stored.access_token_secret(), "old-token");
+            assert!(!failure.payload().to_string().contains("password-fixture"));
+            assert!(
+                server
+                    .join()
+                    .expect("server")
+                    .iter()
+                    .filter(|r| r.starts_with("POST "))
+                    .count()
+                    <= 1
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_unauthorized_requests_reuse_the_new_token_without_switching_accounts() {
+        let runtime = MediaStationRuntime::new().expect("runtime");
+        let old = session("user-1");
+        let generation = runtime.configure_session_profile(old.clone(), "User".to_string(), true);
+        let original = SessionSnapshot {
+            session: old,
+            generation,
+        };
+        let renewed = MediaStationSession::new(
+            original.session.base_url.clone(),
+            "user-1",
+            "renewed",
+            "MediaBrowser Token=\"renewed\"",
+        )
+        .expect("session");
+        runtime.state.lock().session = Some(renewed);
+        let calls = std::cell::Cell::new(0);
+        let result = runtime.with_session_retry(&original, |snapshot| {
+            calls.set(calls.get() + 1);
+            if snapshot.session.access_token_secret() == "test-token" {
+                return Err(session_unauthorized());
+            }
+            Ok(snapshot.session.access_token_secret().to_string())
+        });
+        assert_eq!(result.expect("retry"), "renewed");
+        assert_eq!(calls.get(), 2);
+        runtime.clear_session();
+        let error = runtime
+            .with_session_retry(&original, |_| Err::<(), _>(session_unauthorized()))
+            .expect_err("stale");
+        assert_eq!(error.code, "session_changed");
+    }
+
     fn report_server(request_count: usize) -> (Url, thread::JoinHandle<Vec<String>>) {
+        response_server(vec![(204, ""); request_count])
+    }
+
+    fn response_server(
+        responses: Vec<(u16, &'static str)>,
+    ) -> (Url, thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("listener should bind");
         let address = listener.local_addr().expect("address should resolve");
         let server = thread::spawn(move || {
             let mut requests = Vec::new();
-            for _ in 0..request_count {
+            for (status, body) in responses {
                 let (mut stream, _) = listener.accept().expect("request should arrive");
                 let mut request = Vec::new();
                 let mut buffer = [0_u8; 4096];
@@ -9117,7 +9417,7 @@ mod tests {
                 requests.push(String::from_utf8(request).expect("request should be UTF-8"));
                 stream
                     .write_all(
-                        b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        format!("HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes(),
                     )
                     .expect("response should be writable");
             }
@@ -9431,12 +9731,7 @@ mod tests {
         .expect("stored session should be valid");
 
         let error = runtime
-            .commit_persisted_session(
-                guard.generation,
-                replacement,
-                "Replacement User".to_string(),
-                &stored,
-            )
+            .commit_persisted_session(guard.generation, replacement, &stored, None)
             .expect_err("stale authentication must not commit");
 
         assert_eq!(error.code, "session_changed");
@@ -9478,7 +9773,9 @@ mod tests {
             "Saved User",
             "saved-account-secret",
         )
-        .expect("stored session should be valid");
+        .expect("stored session should be valid")
+        .with_login("private-login", "private-password")
+        .expect("login");
         let second = StoredSession::new(
             Url::parse("https://other.example/emby").expect("URL should parse"),
             "second-user",
@@ -9526,6 +9823,8 @@ mod tests {
         assert_eq!(server["clientProfile"], "mediastation_windows");
         assert!(server.get("proxyMode").is_none());
         assert!(!text.contains("saved-account-secret"));
+        assert!(!text.contains("private-login"));
+        assert!(!text.contains("private-password"));
         assert!(!text.contains("second-account-secret"));
         assert!(!text.to_ascii_lowercase().contains("token"));
         assert!(!text.to_ascii_lowercase().contains("authorization"));

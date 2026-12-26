@@ -43,6 +43,9 @@ function accountFixture() {
         ...current, configured: !new URLSearchParams(location.search).has('gateway'),
     });
     window.jmpNative.mediaStationListAccounts = id => respond(id, 'list_accounts', { servers });
+    window.jmpNative.mediaStationSwitchAccount = id => respond(id, 'switch_account', {
+        code: window.accountFixture.switchFailure, message: 'The server capabilities could not be loaded',
+    }, false);
     window.jmpNative.mediaStationAuthenticate = (id, baseUrl, username, password, clientProfile) => {
         window.accountFixture.authentications.push({ baseUrl, username, password, clientProfile });
         respond(id, 'authenticate', { code: window.accountFixture.authenticationFailureCode || 'fixture_validation_only', message: '离线测试：账号未保存' }, false);
@@ -197,7 +200,14 @@ async function main() {
             await assertConnectionSettings(page);
             await page.locator('#login-cancel').click();
             await openAccounts(page);
+            for (const [code, hint] of [['saved_login_required', '输入一次密码'], ['saved_login_invalid', '自动登录失败'], ['server_capabilities_unavailable', '无法读取服务器信息']]) {
+                await page.evaluate(code => { window.accountFixture.switchFailure = code; }, code);
+                await other.locator('.saved-account-switch').click();
+                await page.locator('#toast:not(.hidden)').filter({ hasText: hint }).waitFor();
+            }
             await other.locator('button[title="修改账号"]').click();
+            assert.match(await page.locator('#login-storage').textContent(), /Windows 凭据管理器/);
+            assert.equal(await page.locator('#password').inputValue(), '', 'saved secrets stay in native storage');
             assert.equal(await page.locator('#server-url').inputValue(), 'https://other.example.test');
             assert.equal(await page.locator('#server-url').isEditable(), false);
             assert.equal(await page.locator('#username').inputValue(), '其他用户');

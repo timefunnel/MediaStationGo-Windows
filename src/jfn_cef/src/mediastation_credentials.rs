@@ -12,7 +12,8 @@ const ACCOUNT_CREDENTIAL_SUFFIX: &str = ".v1";
 const ACCOUNT_CREDENTIAL_FILTER: &str = "MediaStationGo.Windows.Account.*";
 const ACCOUNT_ID_LEN: usize = 64;
 const CREDENTIAL_SCHEMA_VERSION: u64 = 3;
-const MAX_CREDENTIAL_BYTES: usize = 3_072;
+// CRED_MAX_CREDENTIAL_BLOB_SIZE, in bytes (including JSON escaping).
+const MAX_CREDENTIAL_BYTES: usize = 5 * 512;
 const MAX_CREDENTIAL_TARGET_UNITS: usize = 256;
 
 /// Stable, hash-based credential target for a saved account. Derived from
@@ -61,6 +62,8 @@ pub(crate) struct StoredSession {
     pub(crate) user_name: String,
     pub(crate) connection: MediaStationConnectionProfile,
     access_token: String,
+    // The login name can differ from the server's display name.
+    login: Option<(String, String)>,
 }
 
 impl StoredSession {
@@ -109,7 +112,33 @@ impl StoredSession {
             user_name,
             connection,
             access_token,
+            login: None,
         })
+    }
+
+    pub(crate) fn with_login(
+        mut self,
+        username: &str,
+        password: &str,
+    ) -> Result<Self, CredentialError> {
+        validate_field("user_name", username, 256)?;
+        self.login = Some((username.to_string(), password.to_string()));
+        Ok(self)
+    }
+
+    pub(crate) fn login_secret(&self) -> Option<(&str, &str)> {
+        self.login
+            .as_ref()
+            .map(|(name, password)| (name.as_str(), password.as_str()))
+    }
+
+    // Only the per-account entry owns the password. The active snapshot
+    // identifies the last selected account and never needs another copy.
+    pub(crate) fn session_only(&self) -> Self {
+        Self {
+            login: None,
+            ..self.clone()
+        }
     }
 
     pub(crate) fn to_session_with_proxy(
@@ -138,7 +167,7 @@ impl StoredSession {
     }
 
     fn encode(&self) -> Result<Vec<u8>, CredentialError> {
-        let bytes = serde_json::to_vec(&json!({
+        let mut value = json!({
             "version": CREDENTIAL_SCHEMA_VERSION,
             "baseUrl": self.base_url.as_str(),
             "userId": self.user_id,
@@ -147,8 +176,13 @@ impl StoredSession {
             "connection": {
                 "clientProfile": self.connection.client.as_str(),
             },
-        }))
-        .map_err(|_| CredentialError::new("credential_encode_failed"))?;
+        });
+        // Additive v3 field: older clients can still read and use the token.
+        if let Some((username, password)) = self.login_secret() {
+            value["login"] = json!({ "username": username, "password": password });
+        }
+        let bytes = serde_json::to_vec(&value)
+            .map_err(|_| CredentialError::new("credential_encode_failed"))?;
         if bytes.len() > MAX_CREDENTIAL_BYTES {
             return Err(CredentialError::new("credential_too_large"));
         }
@@ -173,12 +207,19 @@ impl StoredSession {
         let base_url = required_string(&value, "baseUrl")?;
         let base_url = Url::parse(&base_url)
             .map_err(|_| CredentialError::new("credential_base_url_invalid"))?;
-        Self::new_with_profile(
+        let stored = Self::new_with_profile(
             base_url,
             required_string(&value, "userId")?,
             required_string(&value, "userName")?,
             required_string(&value, "accessToken")?,
             connection,
+        )?;
+        let Some(login) = value.get("login") else {
+            return Ok(stored);
+        };
+        stored.with_login(
+            &required_string(login, "username")?,
+            &required_string(login, "password")?,
         )
     }
 }
@@ -540,6 +581,53 @@ mod tests {
     }
 
     #[test]
+    fn remembered_login_is_private_to_the_account_and_preserves_blank_passwords() {
+        for password in ["  密码 \"unicode\"  ", ""] {
+            let stored = session()
+                .with_login("actual-login", password)
+                .expect("login");
+            let saved = StoredSession::decode(&stored.encode().expect("encode")).expect("decode");
+            assert_eq!(saved.login_secret(), Some(("actual-login", password)));
+            assert_eq!(saved.user_name, "Test User");
+            assert!(!format!("{saved:?}").contains("actual-login"));
+            assert!(!format!("{saved:?}").contains("unicode"));
+            let active = saved.session_only();
+            let encoded = active.encode().expect("encode active");
+            assert!(!String::from_utf8_lossy(&encoded).contains("actual-login"));
+            assert_eq!(
+                StoredSession::decode(&encoded)
+                    .expect("active")
+                    .login_secret(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn credentials_distinguish_legacy_tokens_from_invalid_or_oversized_logins() {
+        let legacy = br#"{"version":3,"baseUrl":"https://media.example","userId":"u","userName":"n","accessToken":"t","connection":{"clientProfile":"senplayer"}}"#;
+        let stored = StoredSession::decode(legacy).expect("v3 token");
+        assert!(stored.login_secret().is_none());
+        assert_eq!(stored.access_token_secret(), "t");
+        let mut invalid: Value = serde_json::from_slice(legacy).expect("legacy JSON");
+        invalid["version"] = json!(CREDENTIAL_SCHEMA_VERSION);
+        invalid["login"] = json!({"username": "n"});
+        assert_eq!(
+            StoredSession::decode(invalid.to_string().as_bytes())
+                .expect_err("missing password")
+                .code(),
+            "credential_field_missing"
+        );
+        let oversized = stored
+            .with_login("n", &"x".repeat(MAX_CREDENTIAL_BYTES))
+            .expect("login");
+        assert_eq!(
+            oversized.encode().expect_err("oversize").code(),
+            "credential_too_large"
+        );
+    }
+
+    #[test]
     fn emby_credential_codec_round_trips_client_identity() {
         let profile = MediaStationConnectionProfile::emby(MediaStationClientProfile::SenPlayer);
         let session = StoredSession::new_with_profile(
@@ -693,14 +781,17 @@ mod tests {
             std::process::id()
         ));
         let _ = store.delete();
-        store.save(&session()).expect("credential should save");
+        let stored = session()
+            .with_login("login-name", "test-only")
+            .expect("test login");
+        store.save(&stored).expect("credential should save");
 
         let loaded = store
             .load()
             .expect("credential should load")
             .expect("credential should exist");
-        assert_eq!(loaded, session());
         assert!(store.delete().expect("credential should delete"));
+        assert_eq!(loaded, stored);
         assert!(
             store
                 .load()

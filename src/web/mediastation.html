@@ -49,7 +49,8 @@
         <label>服务器地址<input id="server-url" name="server" type="url" inputmode="url" placeholder="https://example.com" required></label>
 
         <label>用户名<input id="username" name="username" autocomplete="username" required></label>
-        <label>密码<span class="password-field"><input id="password" name="password" type="password" autocomplete="current-password"><button id="password-visibility" type="button" aria-label="显示密码" aria-pressed="false"></button></span></label>
+        <label>密码<span class="password-field"><input id="password" name="password" type="password" autocomplete="current-password" aria-describedby="login-storage"><button id="password-visibility" type="button" aria-label="显示密码" aria-pressed="false"></button></span></label>
+        <p id="login-storage">密码将保存在本机 Windows 凭据管理器中，用于自动登录。建议使用 HTTPS。</p>
         <details class="login-advanced"><summary>高级连接选项</summary><fieldset id="emby-client-profile-field" class="login-connection-fieldset login-client-profile-field">
           <legend>兼容身份（高级） <span class="inline-tip" tabindex="0" aria-label="默认使用 MediaStation Windows 身份；仅在服务器明确要求时选择 SenPlayer 或 Infuse。">i<span role="tooltip">默认使用 MediaStation Windows 身份；仅在服务器明确要求时选择 SenPlayer 或 Infuse。</span></span></legend>
           <div class="login-option-cards login-client-profile-options" role="radiogroup" aria-label="客户端身份">
