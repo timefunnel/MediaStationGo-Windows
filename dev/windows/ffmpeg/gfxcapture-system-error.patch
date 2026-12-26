@@ -1,0 +1,10 @@
+diff --git a/libavfilter/vsrc_gfxcapture_winrt.cpp b/libavfilter/vsrc_gfxcapture_winrt.cpp
+--- a/libavfilter/vsrc_gfxcapture_winrt.cpp
++++ b/libavfilter/vsrc_gfxcapture_winrt.cpp
+@@ -54,5 +54,6 @@
+ #include <mutex>
+ #include <regex>
+ #include <string>
++#include <system_error>
+ #include <thread>
+ #include <type_traits>

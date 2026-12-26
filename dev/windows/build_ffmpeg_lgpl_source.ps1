@@ -20,8 +20,11 @@ $BuildDir = Join-Path $ThirdPartyDir "ffmpeg-build-$FfmpegCommit"
 $InstallDir = Join-Path $ThirdPartyDir "ffmpeg-install-$FfmpegCommit"
 $BuildStamp = Join-Path $InstallDir "lib\mediastation-ffmpeg-source.sha256"
 $CachedConfigHeader = Join-Path $InstallDir "lib\mediastation-ffmpeg-config.h"
-$TrueHdPatch = Join-Path $PSScriptRoot "ffmpeg\truehd-single-substream-layout.patch"
-$DoviSplitPatch = Join-Path $PSScriptRoot "ffmpeg\dovi-split.patch"
+$FfmpegPatches = @(
+    (Join-Path $PSScriptRoot "ffmpeg\truehd-single-substream-layout.patch")
+    (Join-Path $PSScriptRoot "ffmpeg\dovi-split.patch")
+    (Join-Path $PSScriptRoot "ffmpeg\gfxcapture-system-error.patch")
+)
 $TrueHdTest = Join-Path $PSScriptRoot "test_ffmpeg_truehd.ps1"
 $TrueHdFixture = Join-Path $PSScriptRoot "ffmpeg\single-substream-5point1.thd.hex"
 
@@ -97,8 +100,7 @@ function Initialize-PinnedFfmpegSource {
     if ($LASTEXITCODE -ne 0 -or $ActualCommit -ne $FfmpegCommit) {
         throw "Pinned FFmpeg commit mismatch: expected=$FfmpegCommit actual=$ActualCommit"
     }
-    $Patches = @($TrueHdPatch, $DoviSplitPatch)
-    foreach ($Patch in $Patches) {
+    foreach ($Patch in $FfmpegPatches) {
         & git -C $SourceDir apply --reverse --check $Patch 2>$null
         if ($LASTEXITCODE -eq 0) { continue }
         & git -C $SourceDir apply --check $Patch
@@ -114,7 +116,7 @@ function Initialize-PinnedFfmpegSource {
         $env:GIT_INDEX_FILE = $CheckIndex
         & git -C $SourceDir read-tree HEAD
         if ($LASTEXITCODE -ne 0) { throw 'Cannot initialize FFmpeg verification index' }
-        foreach ($Patch in $Patches) {
+        foreach ($Patch in $FfmpegPatches) {
             & git -C $SourceDir apply --cached $Patch
             if ($LASTEXITCODE -ne 0) { throw 'Cannot derive expected FFmpeg source tree' }
         }
@@ -123,7 +125,7 @@ function Initialize-PinnedFfmpegSource {
         if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect actual FFmpeg source tree' }
         $ActualTree = (& git -C $SourceDir write-tree).Trim()
         if ($LASTEXITCODE -ne 0 -or $ActualTree -ne $ExpectedTree) {
-            throw 'Pinned FFmpeg source differs from the tracked TrueHD and Dolby Vision patches'
+            throw 'Pinned FFmpeg source differs from the tracked patches'
         }
     } finally {
         $env:GIT_INDEX_FILE = $PreviousIndex
@@ -191,8 +193,7 @@ $ContractMaterial = @(
     $FfmpegVersion,
     $FfmpegCommit,
     (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant(),
-    (Get-FileHash -LiteralPath $TrueHdPatch -Algorithm SHA256).Hash.ToLowerInvariant(),
-    (Get-FileHash -LiteralPath $DoviSplitPatch -Algorithm SHA256).Hash.ToLowerInvariant(),
+    (($FfmpegPatches | ForEach-Object { (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant() }) -join "`n"),
     (Get-FileHash -LiteralPath $TrueHdTest -Algorithm SHA256).Hash.ToLowerInvariant(),
     (Get-FileHash -LiteralPath $TrueHdFixture -Algorithm SHA256).Hash.ToLowerInvariant()
 ) -join "`n"
