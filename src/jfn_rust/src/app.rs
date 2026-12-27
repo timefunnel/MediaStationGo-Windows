@@ -89,7 +89,15 @@ fn init_logging(log_file: Option<String>, log_level: &str) {
 }
 
 fn init_single_instance() -> bool {
-    let id = crate::instance_id::instance_id();
+    let id = match jfn_config::instance_id() {
+        Ok(id) => id.to_owned(),
+        Err(error) => {
+            // Preserve the existing process-local gate if the profile is
+            // unwritable. This temporary name is never used for Emby.
+            tracing::error!(target: "Main", "Persistent instance ID unavailable, using a process-only listener: {error}");
+            uuid::Uuid::new_v4().simple().to_string()
+        }
+    };
     if plat().single_instance_try_signal(&id) {
         tracing::info!(target: "Main", "Signaled existing instance, exiting");
         return false;
@@ -103,7 +111,7 @@ fn init_single_instance() -> bool {
     if !ok {
         tracing::warn!(target: "Main", "Single-instance listener failed to start");
     }
-    install_listener_guard();
+    install_listener_guard(id);
     true
 }
 
@@ -686,17 +694,17 @@ pub fn jfn_app_main() -> c_int {
 
 static LISTENER_GUARD: OnceLock<ListenerGuardSlot> = OnceLock::new();
 
-struct ListenerGuardSlot;
+struct ListenerGuardSlot(String);
 impl Drop for ListenerGuardSlot {
     fn drop(&mut self) {
-        plat().single_instance_stop(&crate::instance_id::instance_id());
+        plat().single_instance_stop(&self.0);
     }
 }
 unsafe impl Send for ListenerGuardSlot {}
 unsafe impl Sync for ListenerGuardSlot {}
 
-fn install_listener_guard() {
-    let _ = LISTENER_GUARD.set(ListenerGuardSlot);
+fn install_listener_guard(id: String) {
+    let _ = LISTENER_GUARD.set(ListenerGuardSlot(id));
 }
 
 // =====================================================================

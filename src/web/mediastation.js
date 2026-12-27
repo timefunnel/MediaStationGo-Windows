@@ -1194,7 +1194,8 @@
         if (!(error instanceof Error)) return '请求失败';
         const codes = {
             invalid_credentials: '服务器未通过账号认证（HTTP 401），请核对账号密码及高级连接选项中的兼容身份。',
-            authentication_forbidden: '服务器拒绝访问（HTTP 403），请在连接设置中检查代理连接方式。',
+            authentication_forbidden: '服务器拒绝访问（HTTP 403），请向管理员确认账号、客户端和设备的访问权限。',
+            device_identity_unavailable: '无法读取或保存本机设备标识，请检查配置目录中的 instance.json 和访问权限。',
             authentication_transport_failed: '连接服务器失败，尚未完成账号验证。请检查代理连接方式，详细原因已记录到日志。',
             session_unavailable: '登录状态已失效',
             saved_login_required: '登录已失效。请点账号旁的铅笔，输入一次密码并保存，以后会自动重登。',

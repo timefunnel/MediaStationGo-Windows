@@ -4930,7 +4930,7 @@ fn authenticate_account(
     password: &str,
     connection: MediaStationConnectionProfile,
 ) -> Result<StoredSession, LoadFailure> {
-    let authorization = native_authorization_header(None, connection.client)?;
+    let authorization = native_authorization_header(base_url, None, connection.client)?;
     let authenticated = api
         .authenticate_with_profile(base_url, username, password, &authorization, connection)
         .map_err(|error| authentication_failure(&error))?;
@@ -4956,8 +4956,11 @@ fn validated_session(
     api: &MediaStationApiClient,
     stored: &StoredSession,
 ) -> Result<MediaStationSession, LoadFailure> {
-    let authorization =
-        native_authorization_header(Some(stored.access_token_secret()), stored.connection.client)?;
+    let authorization = native_authorization_header(
+        &stored.base_url,
+        Some(stored.access_token_secret()),
+        stored.connection.client,
+    )?;
     let session = runtime_session_from_stored(stored, authorization).map_err(|error| {
         LoadFailure::new(
             api_error_code(&error),
@@ -5306,7 +5309,16 @@ fn parse_server_url(raw: &str) -> Result<Url, LoadFailure> {
     Ok(url)
 }
 
+fn emby_device_id(base_url: &Url, instance_id: &str) -> String {
+    // Keep one identity per installation and server, including any base path.
+    // The device ID contains neither the raw installation ID nor account credentials.
+    let server = base_url.as_str().trim_end_matches('/');
+    let digest = Sha256::digest(format!("MediaStationGo.Windows|{server}|{instance_id}"));
+    format!("{digest:x}")[..32].to_string()
+}
+
 fn native_authorization_header(
+    base_url: &Url,
     token: Option<&str>,
     client_profile: MediaStationClientProfile,
 ) -> Result<String, LoadFailure> {
@@ -5323,10 +5335,21 @@ fn native_authorization_header(
             "The server returned an invalid access token",
         ));
     }
+    let instance_id = jfn_config::instance_id().map_err(|error| {
+        log_error(&format!(
+            "MediaStation device identity unavailable: kind={}",
+            error.kind()
+        ));
+        LoadFailure::new(
+            "device_identity_unavailable",
+            "Cannot load persistent device identity",
+        )
+    })?;
+    let device_id = emby_device_id(base_url, instance_id);
     let client = client_profile.authorization_client();
     let version = client_profile.authorization_version(APP_VERSION);
     let mut authorization = format!(
-        "MediaBrowser Client=\"{client}\", Device=\"Windows\", DeviceId=\"mediastation-windows\", Version=\"{version}\""
+        "MediaBrowser Client=\"{client}\", Device=\"Windows\", DeviceId=\"{device_id}\", Version=\"{version}\""
     );
     if let Some(token) = token {
         authorization.push_str(", Token=\"");
@@ -9265,6 +9288,14 @@ mod tests {
         assert_eq!(session.access_token_secret(), "fresh-token");
         assert_eq!(stored.access_token_secret(), session.access_token_secret());
         let requests = server.join().expect("server");
+        let expected = emby_device_id(
+            &old.base_url,
+            jfn_config::instance_id().expect("installation"),
+        );
+        for request in &requests {
+            assert!(request.contains(&format!("DeviceId=\"{expected}\"")));
+            assert!(!request.contains("DeviceId=\"mediastation-windows\""));
+        }
         assert!(requests[0].starts_with("GET /emby/System/Info "));
         assert!(requests[0].contains("old-token"));
         assert!(requests[1].starts_with("POST /emby/Users/AuthenticateByName "));
@@ -11159,8 +11190,48 @@ mod tests {
     }
 
     #[test]
+    fn emby_identity_is_stable_and_isolated_by_installation_and_server() {
+        let url = Url::parse("https://Media.Example:443/emby/").expect("server");
+        let id = emby_device_id(&url, "install-a");
+        assert_eq!(id.len(), 32);
+        assert!(id.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(
+            id,
+            emby_device_id(
+                &Url::parse("https://media.example/emby").expect("same server"),
+                "install-a"
+            )
+        );
+        assert_ne!(id, emby_device_id(&url, "install-b"));
+        for other in [
+            "https://other.example/emby",
+            "https://media.example:8443/emby",
+            "https://media.example/second",
+        ] {
+            assert_ne!(
+                id,
+                emby_device_id(&Url::parse(other).expect("other server"), "install-a")
+            );
+        }
+        let installation = jfn_config::instance_id().expect("installation");
+        let expected = emby_device_id(&url, installation);
+        for client in [
+            MediaStationClientProfile::MediaStationWindows,
+            MediaStationClientProfile::SenPlayer,
+            MediaStationClientProfile::Infuse,
+        ] {
+            for token in [None, Some("token-a"), Some("token-b")] {
+                let header = native_authorization_header(&url, token, client).expect("header");
+                assert!(header.contains(&format!("DeviceId=\"{expected}\"")));
+                assert!(!header.contains(&format!("DeviceId=\"{installation}\"")));
+            }
+        }
+    }
+
+    #[test]
     fn native_authorization_rejects_header_injection() {
         let error = native_authorization_header(
+            &Url::parse("https://media.example").expect("server"),
             Some("token\r\nInjected: value"),
             MediaStationClientProfile::MediaStationWindows,
         )
@@ -11171,8 +11242,12 @@ mod tests {
 
     #[test]
     fn native_authorization_uses_explicit_standard_emby_identity() {
-        let authorization = native_authorization_header(None, MediaStationClientProfile::SenPlayer)
-            .expect("SenPlayer authorization should encode");
+        let authorization = native_authorization_header(
+            &Url::parse("https://media.example").expect("server"),
+            None,
+            MediaStationClientProfile::SenPlayer,
+        )
+        .expect("SenPlayer authorization should encode");
 
         assert!(authorization.contains("Client=\"SenPlayer\""));
         assert!(authorization.contains("Version=\"1.0.0\""));

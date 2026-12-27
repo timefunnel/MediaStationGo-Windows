@@ -6,6 +6,9 @@
 //! suppresses fields that are at their default (empty strings, sentinel
 //! values, zero geometry) so existing config files round-trip unchanged.
 
+mod instance_id;
+pub use instance_id::instance_id;
+
 use jfn_platform_abi::WindowDecorations;
 use parking_lot::{Condvar, Mutex};
 use serde_json::{Map, Value, json};

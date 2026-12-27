@@ -2278,7 +2278,9 @@ dependencies = [
  "jfn-platform-abi",
  "parking_lot",
  "serde_json",
+ "tempfile",
  "url",
+ "uuid",
 ]
 
 [[package]]
